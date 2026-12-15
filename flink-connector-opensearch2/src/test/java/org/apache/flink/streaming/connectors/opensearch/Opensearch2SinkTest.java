@@ -56,11 +56,8 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedDeque;
-import java.util.concurrent.locks.Condition;
-import java.util.concurrent.locks.Lock;
-import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.Semaphore;
 import java.util.function.Consumer;
-import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -69,8 +66,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public class Opensearch2SinkTest {
     private HttpServer server;
     private final Deque<Consumer<HttpResponse>> responses = new ConcurrentLinkedDeque<>();
-    private final Lock lock = new ReentrantLock();
-    private final Condition flushed = lock.newCondition();
+    // One permit per bulk request served. A Condition would lose a signal that fires before the
+    // test thread starts waiting, and the test would then hang until its timeout.
+    private final Semaphore flushed = new Semaphore(0);
 
     @BeforeEach
     public void setUp() throws IOException {
@@ -83,13 +81,8 @@ public class Opensearch2SinkTest {
                     } else if (method.equalsIgnoreCase("POST")) {
                         // Bulk responses are configured per test case
                         return (req, resp, context) -> {
-                            lock.lock();
-                            try {
-                                responses.poll().accept(resp);
-                                flushed.signalAll();
-                            } finally {
-                                lock.unlock();
-                            }
+                            responses.poll().accept(resp);
+                            flushed.release();
                         };
                     } else {
                         return null;
@@ -423,21 +416,14 @@ public class Opensearch2SinkTest {
         // Await for flush to be complete
         awaitForFlushToFinish();
 
-        // since the previous flush should have resulted in a request re-add from the failure
-        // handler,
-        // we should have flushed again, and eventually be blocked before snapshot triggers the 2nd
-        // flush
-
-        // current number of pending request should be 1 due to the re-add, since the
-        // failureRequestIndexer will be called only on the next bulk flush interval, we may need
-        // to wait for numPendingRequests to be updated.
-        awaitForCondition(() -> sink.getNumPendingRequests() == 1);
-
-        // Await for flush to be complete
+        // The failure handler re-adds the failed request, so the snapshot has to flush a second
+        // time before it can finish. numPendingRequests is 1 only between the two flushes, which
+        // a polling thread can miss, so wait for the second flush instead of sampling the counter.
         awaitForFlushToFinish();
 
         // the snapshot should finish with no exceptions
         snapshotThread.sync();
+        assertThat(sink.getNumPendingRequests()).isEqualTo(0);
 
         testHarness.close();
     }
@@ -564,18 +550,7 @@ public class Opensearch2SinkTest {
         };
     }
 
-    private static void awaitForCondition(Supplier<Boolean> condition) throws InterruptedException {
-        while (!condition.get()) {
-            Thread.sleep(1);
-        }
-    }
-
     private void awaitForFlushToFinish() throws InterruptedException {
-        lock.lock();
-        try {
-            flushed.await();
-        } finally {
-            lock.unlock();
-        }
+        flushed.acquire();
     }
 }
