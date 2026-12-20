@@ -56,9 +56,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedDeque;
-import java.util.concurrent.locks.Condition;
-import java.util.concurrent.locks.Lock;
-import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.Phaser;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -69,8 +67,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public class OpensearchSinkTest {
     private HttpServer server;
     private final Deque<Consumer<HttpResponse>> responses = new ConcurrentLinkedDeque<>();
-    private final Lock lock = new ReentrantLock();
-    private final Condition flushed = lock.newCondition();
+    private final Phaser phaser = new Phaser();
 
     @BeforeEach
     public void setUp() throws IOException {
@@ -83,13 +80,8 @@ public class OpensearchSinkTest {
                     } else if (method.equalsIgnoreCase("POST")) {
                         // Bulk responses are configured per test case
                         return (req, resp, context) -> {
-                            lock.lock();
-                            try {
-                                responses.poll().accept(resp);
-                                flushed.signalAll();
-                            } finally {
-                                lock.unlock();
-                            }
+                            responses.poll().accept(resp);
+                            phaser.arriveAndAwaitAdvance();
                         };
                     } else {
                         return null;
@@ -133,6 +125,7 @@ public class OpensearchSinkTest {
                                         "_doc",
                                         "1",
                                         new Exception("artificial failure for record")))));
+        phaser.register();
         testHarness.open();
 
         // setup the next bulk request, and its mock item failures
@@ -160,6 +153,7 @@ public class OpensearchSinkTest {
         final OneInputStreamOperatorTestHarness<String, Object> testHarness =
                 new OneInputStreamOperatorTestHarness<>(new StreamSink<>(sink));
 
+        phaser.register();
         testHarness.open();
 
         responses.add(
@@ -186,7 +180,7 @@ public class OpensearchSinkTest {
      * logic is broken.
      */
     @Test
-    @Timeout(10)
+    @Timeout(5)
     public void testItemFailureRethrownOnCheckpointAfterFlush() throws Throwable {
         final OpensearchSink.Builder<String> builder =
                 new OpensearchSink.Builder<>(
@@ -199,6 +193,7 @@ public class OpensearchSinkTest {
         final OneInputStreamOperatorTestHarness<String, Object> testHarness =
                 new OneInputStreamOperatorTestHarness<>(new StreamSink<>(sink));
 
+        phaser.bulkRegister(2);
         testHarness.open();
 
         responses.add(
@@ -266,6 +261,7 @@ public class OpensearchSinkTest {
         final OneInputStreamOperatorTestHarness<String, Object> testHarness =
                 new OneInputStreamOperatorTestHarness<>(new StreamSink<>(sink));
 
+        phaser.register();
         testHarness.open();
 
         // Let the whole bulk request fail
@@ -295,6 +291,7 @@ public class OpensearchSinkTest {
         final OneInputStreamOperatorTestHarness<String, Object> testHarness =
                 new OneInputStreamOperatorTestHarness<>(new StreamSink<>(sink));
 
+        phaser.register();
         testHarness.open();
 
         // Let the whole bulk request fail
@@ -314,7 +311,7 @@ public class OpensearchSinkTest {
      * logic is broken.
      */
     @Test
-    @Timeout(10)
+    @Timeout(5)
     public void testBulkFailureRethrownOnOnCheckpointAfterFlush() throws Throwable {
         final OpensearchSink.Builder<String> builder =
                 new OpensearchSink.Builder<>(
@@ -327,6 +324,7 @@ public class OpensearchSinkTest {
         final OneInputStreamOperatorTestHarness<String, Object> testHarness =
                 new OneInputStreamOperatorTestHarness<>(new StreamSink<>(sink));
 
+        phaser.bulkRegister(2);
         testHarness.open();
 
         responses.add(
@@ -373,7 +371,7 @@ public class OpensearchSinkTest {
      * checkpoints; we set a timeout because the test will not finish if the logic is broken.
      */
     @Test
-    @Timeout(10)
+    @Timeout(5)
     public void testAtLeastOnceSink() throws Throwable {
         final OpensearchSink.Builder<String> builder =
                 new OpensearchSink.Builder<>(
@@ -387,6 +385,7 @@ public class OpensearchSinkTest {
         final OneInputStreamOperatorTestHarness<String, Object> testHarness =
                 new OneInputStreamOperatorTestHarness<>(new StreamSink<>(sink));
 
+        phaser.bulkRegister(2);
         testHarness.open();
 
         // setup the next bulk request, and its mock item failures;
@@ -452,7 +451,7 @@ public class OpensearchSinkTest {
      * set a timeout because the test will not finish if the logic is broken.
      */
     @Test
-    @Timeout(10)
+    @Timeout(5)
     public void testDoesNotWaitForPendingRequestsIfFlushingDisabled() throws Exception {
         final OpensearchSink.Builder<String> builder =
                 new OpensearchSink.Builder<>(
@@ -465,6 +464,7 @@ public class OpensearchSinkTest {
         final OneInputStreamOperatorTestHarness<String, Object> testHarness =
                 new OneInputStreamOperatorTestHarness<>(new StreamSink<>(sink));
 
+        phaser.register();
         testHarness.open();
 
         responses.add(
@@ -576,11 +576,6 @@ public class OpensearchSinkTest {
     }
 
     private void awaitForFlushToFinish() throws InterruptedException {
-        lock.lock();
-        try {
-            flushed.await();
-        } finally {
-            lock.unlock();
-        }
+        phaser.arriveAndAwaitAdvance();
     }
 }
