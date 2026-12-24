@@ -56,9 +56,9 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedDeque;
-import java.util.concurrent.locks.Condition;
-import java.util.concurrent.locks.Lock;
-import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.Phaser;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -69,8 +69,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public class Opensearch2SinkTest {
     private HttpServer server;
     private final Deque<Consumer<HttpResponse>> responses = new ConcurrentLinkedDeque<>();
-    private final Lock lock = new ReentrantLock();
-    private final Condition flushed = lock.newCondition();
+    private final Phaser phaser = new Phaser();
 
     @BeforeEach
     public void setUp() throws IOException {
@@ -83,13 +82,8 @@ public class Opensearch2SinkTest {
                     } else if (method.equalsIgnoreCase("POST")) {
                         // Bulk responses are configured per test case
                         return (req, resp, context) -> {
-                            lock.lock();
-                            try {
-                                responses.poll().accept(resp);
-                                flushed.signalAll();
-                            } finally {
-                                lock.unlock();
-                            }
+                            responses.poll().accept(resp);
+                            arriveAndAwaitAdvance();
                         };
                     } else {
                         return null;
@@ -132,6 +126,7 @@ public class Opensearch2SinkTest {
                                         "test",
                                         "1",
                                         new Exception("artificial failure for record")))));
+        phaser.register();
         testHarness.open();
 
         // setup the next bulk request, and its mock item failures
@@ -159,6 +154,7 @@ public class Opensearch2SinkTest {
         final OneInputStreamOperatorTestHarness<String, Object> testHarness =
                 new OneInputStreamOperatorTestHarness<>(new StreamSink<>(sink));
 
+        phaser.register();
         testHarness.open();
 
         responses.add(
@@ -184,7 +180,7 @@ public class Opensearch2SinkTest {
      * logic is broken.
      */
     @Test
-    @Timeout(10)
+    @Timeout(5)
     public void testItemFailureRethrownOnCheckpointAfterFlush() throws Throwable {
         final Opensearch2Sink.Builder<String> builder =
                 new Opensearch2Sink.Builder<>(
@@ -197,6 +193,7 @@ public class Opensearch2SinkTest {
         final OneInputStreamOperatorTestHarness<String, Object> testHarness =
                 new OneInputStreamOperatorTestHarness<>(new StreamSink<>(sink));
 
+        phaser.bulkRegister(2);
         testHarness.open();
 
         responses.add(
@@ -263,6 +260,7 @@ public class Opensearch2SinkTest {
         final OneInputStreamOperatorTestHarness<String, Object> testHarness =
                 new OneInputStreamOperatorTestHarness<>(new StreamSink<>(sink));
 
+        phaser.register();
         testHarness.open();
 
         // Let the whole bulk request fail
@@ -292,6 +290,7 @@ public class Opensearch2SinkTest {
         final OneInputStreamOperatorTestHarness<String, Object> testHarness =
                 new OneInputStreamOperatorTestHarness<>(new StreamSink<>(sink));
 
+        phaser.register();
         testHarness.open();
 
         // Let the whole bulk request fail
@@ -311,7 +310,7 @@ public class Opensearch2SinkTest {
      * logic is broken.
      */
     @Test
-    @Timeout(10)
+    @Timeout(5)
     public void testBulkFailureRethrownOnOnCheckpointAfterFlush() throws Throwable {
         final Opensearch2Sink.Builder<String> builder =
                 new Opensearch2Sink.Builder<>(
@@ -324,6 +323,7 @@ public class Opensearch2SinkTest {
         final OneInputStreamOperatorTestHarness<String, Object> testHarness =
                 new OneInputStreamOperatorTestHarness<>(new StreamSink<>(sink));
 
+        phaser.bulkRegister(2);
         testHarness.open();
 
         responses.add(
@@ -370,7 +370,7 @@ public class Opensearch2SinkTest {
      * checkpoints; we set a timeout because the test will not finish if the logic is broken.
      */
     @Test
-    @Timeout(10)
+    @Timeout(5)
     public void testAtLeastOnceSink() throws Throwable {
         final Opensearch2Sink.Builder<String> builder =
                 new Opensearch2Sink.Builder<>(
@@ -384,6 +384,7 @@ public class Opensearch2SinkTest {
         final OneInputStreamOperatorTestHarness<String, Object> testHarness =
                 new OneInputStreamOperatorTestHarness<>(new StreamSink<>(sink));
 
+        phaser.bulkRegister(2);
         testHarness.open();
 
         // setup the next bulk request, and its mock item failures;
@@ -448,7 +449,7 @@ public class Opensearch2SinkTest {
      * set a timeout because the test will not finish if the logic is broken.
      */
     @Test
-    @Timeout(10)
+    @Timeout(5)
     public void testDoesNotWaitForPendingRequestsIfFlushingDisabled() throws Exception {
         final Opensearch2Sink.Builder<String> builder =
                 new Opensearch2Sink.Builder<>(
@@ -461,6 +462,7 @@ public class Opensearch2SinkTest {
         final OneInputStreamOperatorTestHarness<String, Object> testHarness =
                 new OneInputStreamOperatorTestHarness<>(new StreamSink<>(sink));
 
+        phaser.register();
         testHarness.open();
 
         responses.add(
@@ -570,12 +572,19 @@ public class Opensearch2SinkTest {
         }
     }
 
-    private void awaitForFlushToFinish() throws InterruptedException {
-        lock.lock();
+    private void arriveAndAwaitAdvance() {
         try {
-            flushed.await();
-        } finally {
-            lock.unlock();
+            phaser.awaitAdvanceInterruptibly(phaser.arrive(), 5, TimeUnit.SECONDS);
+        } catch (final InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("The wait for interrupted", ex);
+        } catch (final TimeoutException ex) {
+            phaser.forceTermination();
+            throw new RuntimeException("The phaser timed out waiting", ex);
         }
+    }
+
+    private void awaitForFlushToFinish() throws InterruptedException {
+        arriveAndAwaitAdvance();
     }
 }
