@@ -57,6 +57,8 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.Phaser;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -81,7 +83,7 @@ public class Opensearch2SinkTest {
                         // Bulk responses are configured per test case
                         return (req, resp, context) -> {
                             responses.poll().accept(resp);
-                            phaser.arriveAndAwaitAdvance();
+                            arriveAndAwaitAdvance();
                         };
                     } else {
                         return null;
@@ -570,7 +572,19 @@ public class Opensearch2SinkTest {
         }
     }
 
+    private void arriveAndAwaitAdvance() {
+        try {
+            phaser.awaitAdvanceInterruptibly(phaser.arrive(), 5, TimeUnit.SECONDS);
+        } catch (final InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("The wait for interrupted", ex);
+        } catch (final TimeoutException ex) {
+            phaser.forceTermination();
+            throw new RuntimeException("The phaser timed out waiting", ex);
+        }
+    }
+
     private void awaitForFlushToFinish() throws InterruptedException {
-        phaser.arriveAndAwaitAdvance();
+        arriveAndAwaitAdvance();
     }
 }
